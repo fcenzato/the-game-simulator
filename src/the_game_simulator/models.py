@@ -1,7 +1,13 @@
 import random
 import time
-from collections.abc import Callable
-from itertools import cycle
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from enum import StrEnum
+
+
+class MoveType(StrEnum):
+    PLAY = "PLAY"
+    END_TURN = "END_TURN"
 
 
 class Card(int):
@@ -11,13 +17,17 @@ class Card(int):
         return super().__new__(cls, n)
 
 
+class EmptyDeckError(Exception):
+    pass
+
+
 class Deck:
     def __init__(self):
         self.cards = [Card(n) for n in range(2, 100)]
 
     def draw(self) -> Card:
         if not self.cards:
-            raise ValueError("Deck is empty")
+            raise EmptyDeckError("Deck is empty")
         return self.cards.pop()
 
     def shuffle(self):
@@ -25,6 +35,9 @@ class Deck:
 
     def __repr__(self) -> str:
         return f"Deck({len(self.cards)} cards)"
+
+    def is_empty(self) -> bool:
+        return not self.cards
 
 
 validation_function_type = Callable[[Card, Card], bool]
@@ -36,6 +49,10 @@ def increasing(last_card: Card, new_card: Card) -> bool:
 
 def decreasing(last_card: Card, new_card: Card) -> bool:
     return new_card < last_card or new_card == last_card + 10
+
+
+class CardNotAllowedError(Exception):
+    pass
 
 
 class Stack:
@@ -50,7 +67,7 @@ class Stack:
 
     def push(self, card: Card):
         if not self.is_card_allowed(card):
-            raise ValueError("Invalid card for this stack")
+            raise CardNotAllowedError("Invalid card for this stack")
         self.cards.append(card)
 
     def is_card_allowed(self, card: Card) -> bool:
@@ -58,6 +75,9 @@ class Stack:
 
     def __repr__(self) -> str:
         return f"Stack({self.validation_function.__name__}, card={self.cards[-1]})"
+
+    def print(self):
+        print(f"Stack {self.validation_function.__name__} -  {self.cards[-1]}")
 
 
 class Hand:
@@ -79,6 +99,10 @@ class Hand:
     def is_empty(self) -> bool:
         return not self.cards
 
+    @property
+    def size(self) -> int:
+        return len(self.cards)
+
 
 class Player:
     def __init__(self, name: str, hand: Hand):
@@ -86,10 +110,20 @@ class Player:
         self.hand = hand
 
     def __str__(self) -> str:
-        return f"Player(name={self.name}, hand={self.hand})"
+        return f"{self.name.upper()} - hand: {self.hand})"
 
     def __repr__(self) -> str:
-        return f"Player(name={self.name}, hand={self.hand})"
+        return f"{self.name.upper()} - hand: {self.hand})"
+
+
+@dataclass
+class PlayMove:
+    card: Card
+    stack: Stack
+
+
+class EndTurnMove:
+    pass
 
 
 class GameState:
@@ -97,6 +131,9 @@ class GameState:
         self.players = players
         self.deck = deck
         self.stacks = stacks
+        self.player_order = list(players)
+        self.current_player_index = 0
+        self.played_cards: list[Card] = []
 
     def __repr__(self) -> str:
         return (
@@ -105,6 +142,76 @@ class GameState:
 
     def __str__(self) -> str:
         return f"Players={self.players}, Deck={self.deck}, Stacks={self.stacks}"
+
+    @property
+    def current_player(self) -> Player:
+        return self.player_order[self.current_player_index]
+
+    @property
+    def min_cards_per_turn(self) -> int:
+        if self.deck.is_empty():
+            return 1
+        return 2
+
+    def can_turn_end(self) -> bool:
+        return (
+            len(self.played_cards) >= self.min_cards_per_turn
+        ) | self.current_player.hand.is_empty()
+
+    def next_player(self) -> Player:
+        self.current_player_index = (self.current_player_index + 1) % len(
+            self.player_order
+        )
+        return self.current_player
+
+    def moves_available_iter(self) -> Iterator[PlayMove]:
+        for card in self.current_player.hand.cards:
+            for stack in self.stacks:
+                if stack.is_card_allowed(card):
+                    yield PlayMove(card, stack)
+
+    def can_player_make_move(self) -> bool:
+        return any(True for _ in self.moves_available_iter())
+
+
+class Turn:
+    def __init__(self, game_state: GameState):
+        self.game_state = game_state
+        self.current_player = game_state.current_player
+        self._turn_over = False
+
+    def make_move(self, move: PlayMove | EndTurnMove):
+        if isinstance(move, PlayMove):
+            self.play_move(move)
+        elif isinstance(move, EndTurnMove):
+            self.end_turn()
+
+    def play_move(self, move: PlayMove):
+        if move.card not in self.current_player.hand.cards:
+            raise ValueError("Card not in player's hand")
+        try:
+            move.stack.push(move.card)
+        except CardNotAllowedError as e:
+            raise ValueError(str(e))
+        self.current_player.hand.remove_card(move.card)
+        self.game_state.played_cards.append(move.card)
+        print(f"{self.current_player.name} played {move.card} on {move.stack}")
+
+    def end_turn(self):
+        if not self.game_state.can_turn_end():
+            raise ValueError("Not enough cards played to end turn")
+        self.game_state.played_cards.clear()
+        for _ in range(
+            self.current_player.hand.max_size - len(self.current_player.hand.cards)
+        ):
+            self.current_player.hand.add_card(self.game_state.deck.draw())
+        self.current_player = self.game_state.next_player()
+        self._turn_over = True
+        print(f"Turn ended. Next player is {self.current_player.name}")
+
+    @property
+    def turn_over(self) -> bool:
+        return self._turn_over
 
 
 def init_game(num_players: int = 3) -> GameState:
@@ -124,87 +231,49 @@ def init_game(num_players: int = 3) -> GameState:
 
 
 def view_game_state(game_state: GameState):
+    # clear screen
+    print("\033[H\033[J", end="")
     print("Players:")
-    for player in game_state.players:
-        print(f"  {player}")
+    print(" - ".join(player.name for player in game_state.players))
     print(f"Deck: {game_state.deck}")
     print("Stacks:")
     for stack in game_state.stacks:
         print(f"  {stack}")
+    print("Current player:")
+    print(f"  {game_state.current_player.name}")
+    print(f"  Hand: {game_state.current_player.hand}")
 
 
 def main():
     game_state = init_game()
-    view_game_state(game_state)
 
     game_over: bool = False
-    for player in cycle(game_state.players):
-        print(f"{player.name}'s turn")
-        view_game_state(game_state)
+    while not game_over:
+        turn = Turn(game_state)
+        while not turn.turn_over:
+            view_game_state(game_state)
+            if turn.current_player.hand.is_empty():
+                turn.end_turn()
+                continue
 
-        if not any(
-            card
-            for card in player.hand.cards
-            if any(stack.is_card_allowed(card) for stack in game_state.stacks)
-        ):
-            print(f"{player.name} has no valid moves. Game over.")
-            game_over = True
-            break
-
-        execute_player_move(game_state, player)
-
-        # view stacks:
-        print("Stacks after first move:")
-        for stack in game_state.stacks:
-            print(f"  {stack}")
-
-        execute_player_move(game_state, player)
-
-        while not player.hand.is_empty():
-            another_move = input(
-                f"{player.name}, you still have cards. Do you want to make another move? (y/n): "
-            )
-            if another_move.lower() != "y":
-                print(f"{player.name} ends their turn.")
+            if not game_state.can_player_make_move():
+                print(f"{turn.current_player.name} cannot make a move! Game over!")
+                game_over = True
                 break
-            else:
-                print(f"{player.name} continues their turn.")
-                for stack in game_state.stacks:
-                    print(f"  {stack}")
-                execute_player_move(game_state, player)
 
-        time.sleep(3)
-
-
-def execute_player_move(game_state, player):
-    card, stack = select_move(player.hand, game_state.stacks)
-    stack.push(card)
-    player.hand.remove_card(card)
+            move: PlayMove | EndTurnMove = get_player_move(
+                turn.current_player, game_state
+            )
+            turn.make_move(move)
+            time.sleep(3)
 
 
-def select_move(hand: Hand, stacks: list[Stack]) -> tuple[Card, Stack]:
-    card = select_card(hand)
-    stack = select_stack(stacks)
-    while not stack.is_card_allowed(card):
-        print("Invalid move. Try again.")
-        card = select_card(hand)
-        stack = select_stack(stacks)
-
-    return card, stack
-
-
-def select_card(hand: Hand) -> Card:
-    for i, card in enumerate(hand.cards):
-        print(f"{i + 1}: {card}")
-    choice = int(input("Select a card by number: ")) - 1
-    return hand.cards[choice]
-
-
-def select_stack(stacks: list[Stack]) -> Stack:
-    for i, stack in enumerate(stacks):
-        print(f"{i + 1}: {stack}")
-    choice = int(input("Select a stack by number: ")) - 1
-    return stacks[choice]
+def get_player_move(player: Player, game_state: GameState) -> PlayMove | EndTurnMove:
+    if game_state.can_turn_end():
+        return EndTurnMove()
+    for move in game_state.moves_available_iter():
+        return move
+    raise ValueError("No valid moves available! Game should have been over!")
 
 
 if __name__ == "__main__":
